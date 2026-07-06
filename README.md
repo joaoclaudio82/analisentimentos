@@ -1,18 +1,30 @@
-# Análise de Sentimentos com MCP e GoEmotions
+# API de Análise de Sentimentos com GoEmotions
 
-Projeto  que expõe um servidor [Model Context Protocol (MCP)](https://github.com/modelcontextprotocol) para classificação de emoções com o modelo **GoEmotions** (28 categorias). Inclui um cliente de exemplo que consome as ferramentas MCP diretamente e integra a análise com um resumo gerado pela API da OpenAI.
+API REST que classifica textos nas **28 emoções** do dataset [GoEmotions](https://arxiv.org/abs/2005.00547) (Google Research), usando o modelo [`SamLowe/roberta-base-go_emotions`](https://huggingface.co/SamLowe/roberta-base-go_emotions) e retornando resultados traduzidos para português.
 
-## Visão Geral
+## Arquitetura
 
-- `servidor_sentimentos.py`: servidor MCP com três ferramentas (`analisar_sentimento`, `analisar_sentimento_detalhado`, `comparar_sentimentos`).
-- `cliente.py`: exemplos assíncronos que consomem o servidor via `fastmcp.Client`, incluindo um fluxo opcional com OpenAI para síntese contextual.
-- `paper.md`: material de apoio com explicações e exemplos de interpretação de emoções.
+```
+├── app/
+│   ├── main.py              # FastAPI app + lifespan (pré-carrega o modelo)
+│   ├── config.py            # Nome do modelo e thresholds de confiança
+│   ├── schemas.py           # Schemas Pydantic de request/response
+│   ├── emocoes.py           # Domínio: tradução e montagem da análise (puro, testável)
+│   ├── servico_analise.py   # Serviço que encapsula o pipeline HuggingFace
+│   └── routes.py            # Rotas: POST /analisar e GET /saude
+├── docs/
+│   └── API.md               # Referência completa da API (endpoints, schemas, erros)
+├── cliente.py               # Exemplos de consumo da API (httpx + OpenAI opcional)
+└── pyproject.toml
+```
+
+Separação de responsabilidades simples e direta: **rotas** (HTTP) → **serviço** (modelo de ML) → **domínio** (regras de tradução/agregação). O modelo (~500MB) é carregado uma única vez no startup, via `lifespan` do FastAPI, e injetado nas rotas com `Depends`.
 
 ## Pré-requisitos
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv) (recomendado) ou `pip`
-- Conta na OpenAI (opcional, apenas para o exemplo que gera recomendações)  
+- Conta na OpenAI (opcional, apenas para o exemplo de síntese no `cliente.py`)
   Defina a variável de ambiente `CHAVE_API_OPENAI` ou crie um arquivo `.env` com:
   ```
   CHAVE_API_OPENAI="sua-chave-aqui"
@@ -21,68 +33,100 @@ Projeto  que expõe um servidor [Model Context Protocol (MCP)](https://github.co
 ## Instalação
 
 ```bash
-# Clonar o repositório
 git clone https://github.com/joaoclaudio82/analisentimentos.git
 cd analisentimentos
-
-# Criar ambiente virtual e instalar dependências (com uv)
 uv sync
-
-# Ativar o ambiente
-source .venv/bin/activate
 ```
-
-> Prefere `pip`? Use `python -m venv .venv`, ative o ambiente e rode `pip install -r requirements.txt` gerado por `uv pip compile pyproject.toml`.
 
 ## Como Executar
 
-1. **Iniciar o servidor MCP**
-   ```bash
-   python servidor_sentimentos.py
-   ```
-   O servidor carrega o modelo `SamLowe/roberta-base-go_emotions` e disponibiliza as ferramentas em `http://localhost:8080/sse`.
-
-2. **Rodar o cliente de demonstração (opcional)**
-   Em outro terminal, com o ambiente ativado:
-   ```bash
-   python cliente.py
-   ```
-   O script executa cinco exemplos:
-   - Análise básica (top 5 emoções)
-   - Análise detalhada (todas as 28 emoções)
-   - Comparação de múltiplos textos
-   - Análise de review de produto
-   - Fluxo combinado com a API da OpenAI (requer `CHAVE_API_OPENAI`)
-
-## Ferramentas Disponíveis
-
-| Ferramenta | Descrição | Uso principal |
-|------------|-----------|---------------|
-| `analisar_sentimento` | Retorna as top *k* emoções traduzidas | Dashboards, respostas rápidas |
-| `analisar_sentimento_detalhado` | Lista completa das 28 emoções, com níveis de confiança | Análises profundas, relatórios |
-| `comparar_sentimentos` | Contrasta emoções dominantes em uma lista de textos | Monitoramento de conversas, experimentos A/B |
-
-Todas as respostas são JSON com rótulos em português via dicionário de tradução.
-
-## Estrutura do Projeto
-
+```bash
+uv run uvicorn app.main:app --port 8000
 ```
-├── cliente.py
-├── paper.md
-├── pyproject.toml
-├── servidor_sentimentos.py
-├── uv.lock
-└── README.md
+
+Na primeira execução o modelo é baixado automaticamente (~500MB). Quando aparecer `Uvicorn running on http://127.0.0.1:8000`, a API está pronta.
+
+Documentação interativa (Swagger): http://127.0.0.1:8000/docs
+
+## Endpoint
+
+> 📖 Referência completa — schemas, códigos de erro, exemplos reais e limitações — em [docs/API.md](docs/API.md).
+
+### `POST /analisar`
+
+Aceita um texto único **ou** uma lista de textos no mesmo campo:
+
+```bash
+# Texto único
+curl -X POST http://127.0.0.1:8000/analisar \
+  -H "Content-Type: application/json" \
+  -d '{"textos": "Estou muito feliz hoje!"}'
+
+# Múltiplos textos (comparação)
+curl -X POST http://127.0.0.1:8000/analisar \
+  -H "Content-Type: application/json" \
+  -d '{"textos": ["Que dia maravilhoso!", "Estou muito frustrado."]}'
 ```
+
+Resposta (sempre o mesmo formato, em português, com o percentual calculado para cada uma das 28 emoções, ordenadas da maior para a menor):
+
+```json
+{
+  "total_textos_analisados": 1,
+  "resultados": [
+    {
+      "texto": "Estou muito feliz hoje!",
+      "emocao_dominante": "alegria",
+      "percentual_dominante": 85.12,
+      "resumo": {
+        "emocoes_alta_confianca": 1,
+        "emocoes_media_confianca": 2,
+        "emocoes_baixa_confianca": 25
+      },
+      "todas_emocoes": [
+        {
+          "emocao": "alegria",
+          "percentual": 85.12,
+          "nivel": "alta"
+        }
+      ]
+    }
+  ]
+}
+```
+
+Quer só as top 5 emoções? Pegue os 5 primeiros itens de `todas_emocoes` — a lista já vem ordenada.
+
+**Erros:** `422` para texto vazio, lista vazia ou textos em branco; `500` para falha inesperada do modelo.
+
+### `GET /saude`
+
+Health check simples: `{"status": "ok"}`.
+
+## Cliente de Exemplo
+
+Com o servidor no ar, em outro terminal:
+
+```bash
+uv run python cliente.py
+```
+
+Executa três exemplos: análise de texto único, comparação de múltiplos textos e (se `CHAVE_API_OPENAI` estiver definida) síntese contextual com a OpenAI.
+
+## Testes
+
+```bash
+uv run pytest
+```
+
+A suíte cobre o domínio ([tests/test_emocoes.py](tests/test_emocoes.py)), a validação de entrada ([tests/test_schemas.py](tests/test_schemas.py)) e a API de ponta a ponta com o modelo real ([tests/test_api.py](tests/test_api.py)).
 
 ## Roadmap
 
-- [ ] Adicionar testes automatizados para as ferramentas MCP
-- [ ] Containerizar servidor e cliente com Docker
-- [ ] Expor API REST/GraphQL alternativa
+- [x] Adicionar testes automatizados (pytest + TestClient)
+- [ ] Containerizar com Docker
 - [ ] Criar interface web simples para visualização das emoções
 
 ## Licença
 
 Defina a licença desejada (MIT, Apache 2.0 etc.) e adicione o arquivo correspondente. Atualmente o projeto não possui licença explícita.
-
